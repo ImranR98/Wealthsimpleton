@@ -3,11 +3,14 @@ import json
 import logging
 import sys
 import re
+import atexit
+import signal
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 import argparse
 import random
 import time
+from urllib.request import Request, urlopen
 
 from selenium import webdriver
 
@@ -77,6 +80,61 @@ def convert_datetime(input_string):
 def click_visible(driver, element):
     driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", element)
 
+# A cancelled run kills this process before it can quit the WebDriver session.
+# The sidecar has a single slot, so the dead session blocks every later run and
+# its noVNC viewer shows a blank screen. Clear sessions that no longer answer.
+def clear_stale_sessions(remote, log):
+    base = remote.rstrip("/")
+    try:
+        with urlopen(f"{base}/status", timeout=5) as response:
+            status = json.load(response)
+    except Exception as e:
+        log.warning("Could not read Selenium status: %s", e)
+        return
+    for node in (status.get("value") or {}).get("nodes", []):
+        for slot in node.get("slots", []):
+            session_id = (slot.get("session") or {}).get("sessionId")
+            if not session_id:
+                continue
+            try:
+                with urlopen(f"{base}/session/{session_id}/url", timeout=2) as response:
+                    if response.status == 200:
+                        continue
+            except Exception:
+                pass
+            try:
+                with urlopen(Request(f"{base}/session/{session_id}", method="DELETE"), timeout=5) as response:
+                    response.read()
+                log.info("Cleared stale Selenium session %s", session_id)
+            except Exception as e:
+                log.warning("Could not clear Selenium session %s: %s", session_id, e)
+
+def quit_driver(driver, log):
+    try:
+        driver.quit()
+    except Exception as e:
+        log.warning("Could not close the browser: %s", e)
+
+def stop_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+# The password step can change the URL before 2FA is finished. Treating any
+# URL change as "logged in" navigated away mid-2FA, which then surfaced as a
+# second "wrong credentials" error. Stay on the page until the login/2FA form
+# is gone and the app is no longer on a login/challenge route.
+def login_complete(driver):
+    url = driver.current_url
+    if any(token in url for token in ("/login", "/2fa", "/mfa", "/otp", "/verify", "/verification", "/authenticate", "/challenge")):
+        return False
+    try:
+        fields = driver.find_elements(
+            By.CSS_SELECTOR,
+            'input[type="password"], input[name="email"], input[name="code"], input[name="otp"], input[autocomplete="one-time-code"]',
+        )
+        return not any(field.is_displayed() for field in fields)
+    except Exception:
+        return False
+
 # Main function
 if __name__ == "__main__":
     # Validate arguments
@@ -99,6 +157,8 @@ if __name__ == "__main__":
         stream=sys.stderr,
     )
     log = logging.getLogger('wealthsimpleton')
+    signal.signal(signal.SIGTERM, stop_on_signal)
+    signal.signal(signal.SIGINT, stop_on_signal)
 
     log.info("Wealthsimpleton starting")
     load_dotenv()
@@ -119,6 +179,8 @@ if __name__ == "__main__":
     # reported as "email or password is incorrect". This single flag passes.
     options.add_argument("--disable-blink-features=AutomationControlled")
     os.environ["TMPDIR"] = "/tmp"
+    if remote:
+        clear_stale_sessions(remote, log)
     driver = None
     for attempt in range(3):
         try:
@@ -137,11 +199,12 @@ if __name__ == "__main__":
             time.sleep(5)
     if driver is None:
         raise RuntimeError("Chrome failed to launch after 3 attempts")
+    atexit.register(quit_driver, driver, log)
 
     driver.get("https://my.wealthsimple.com/login")
     log.info("Waiting for login/2FA (timeout: 3600s)...")
-    WebDriverWait(driver, 3600).until(EC.url_changes(driver.current_url)) # Long timeout needed for manual login or 2FA
-    log.info("Logged in, loading activity page")
+    WebDriverWait(driver, 3600).until(login_complete) # Let the person finish password + 2FA without navigating away
+    log.info("Authenticated, loading activity page")
     driver.get("https://my.wealthsimple.com/app/activity")
     WebDriverWait(driver, 300).until(EC.presence_of_element_located((By.XPATH, "//main//button[span[1]/span[3]]")))
     time.sleep(2)
