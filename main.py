@@ -10,7 +10,6 @@ import random
 import time
 
 from selenium import webdriver
-from selenium_stealth import stealth
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -113,8 +112,12 @@ if __name__ == "__main__":
     dataDir = os.environ.get("SELENIUM_PROFILE_DIR", dataDir)
     options.add_argument(f"--user-data-dir={dataDir}")
     options.add_argument("--profile-directory=Default")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option('useAutomationExtension', False)
+    # Wealthsimple's login uses an invisible Cloudflare Turnstile challenge.
+    # The old selenium-stealth Win32/WebGL overrides and the chromedriver
+    # excludeSwitches/useAutomationExtension options both made Turnstile end in
+    # failure_retry and submit an empty token, so a correct password was
+    # reported as "email or password is incorrect". This single flag passes.
+    options.add_argument("--disable-blink-features=AutomationControlled")
     os.environ["TMPDIR"] = "/tmp"
     driver = None
     for attempt in range(3):
@@ -134,18 +137,6 @@ if __name__ == "__main__":
             time.sleep(5)
     if driver is None:
         raise RuntimeError("Chrome failed to launch after 3 attempts")
-    if remote:
-        # selenium-stealth only accepts a local Chrome instance; the remote
-        # driver speaks the same CDP, so present it as Chrome for that check.
-        driver.__class__ = webdriver.Chrome
-    stealth(driver,
-        languages=["en-US", "en"],
-        vendor="Google Inc.",
-        platform="Win32",
-        webgl_vendor="Intel Inc.",
-        renderer="Intel Iris OpenGL Engine",
-        fix_hairline=True,
-        )
 
     driver.get("https://my.wealthsimple.com/login")
     log.info("Waiting for login/2FA (timeout: 3600s)...")
